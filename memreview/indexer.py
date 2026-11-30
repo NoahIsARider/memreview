@@ -4,18 +4,25 @@ Indexes every .md file under the configured source directories. Each source
 directory's basename becomes the item's `source` tag, so you can filter by
 kind (e.g. notes/, skills/, journal/). Embeddings are computed locally via
 Ollama by default; incremental (only new/changed files are embedded).
+
+Both halves run against the in-memory grid: search never parses index.json,
+and the chunks added by an index run are persisted by the pump.
 """
 import glob
 import hashlib
 import json
 import os
+import sys
 import time
-from datetime import datetime
-
-import numpy as np
 import urllib.request
 
-from . import config
+from . import config, runtime
+
+
+def _log(message):
+    """Progress goes to stderr: this code also runs inside the stdio MCP
+    server, where anything on stdout corrupts the JSON-RPC stream."""
+    sys.stderr.write(message + "\n")
 
 
 # ─── Embedding ─────────────────────────────────────────────
@@ -36,28 +43,6 @@ def embed(text, retries=2):
             raise
 
 
-def cosine_sim(a, b):
-    a, b = np.array(a), np.array(b)
-    return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-10))
-
-
-# ─── Index persistence ─────────────────────────────────────
-
-def load_index():
-    if os.path.exists(config.INDEX_FILE):
-        with open(config.INDEX_FILE) as f:
-            return json.load(f)
-    return {"items": [], "meta": {"last_indexed": None, "total": 0}}
-
-
-def save_index(idx):
-    os.makedirs(os.path.dirname(config.INDEX_FILE), exist_ok=True)
-    idx["meta"]["total"] = len(idx["items"])
-    idx["meta"]["last_indexed"] = datetime.now().isoformat()
-    with open(config.INDEX_FILE, "w") as f:
-        json.dump(idx, f, indent=2)
-
-
 def make_item_id(source, name):
     return hashlib.md5(f"{source}:{name}".encode()).hexdigest()[:16]
 
@@ -74,79 +59,33 @@ def chunk_text(text, max_chars=800, overlap=100):
     return chunks
 
 
-# ─── Indexing ──────────────────────────────────────────────
+# ─── Snapshot and search ───────────────────────────────────
 
-def _index_file(idx, source, name, content, existing):
-    """Embed one file (possibly chunked); returns count of new items."""
-    new_count = 0
-    chunks = chunk_text(content)
-    for i, chunk in enumerate(chunks):
-        item_id = make_item_id(source, f"{name}.{i}")
-        if item_id in existing:
-            continue
-        try:
-            vec = embed(chunk)
-        except Exception as e:
-            print(f"    ✗ {name}[{i}]: {e}")
-            continue
-        idx["items"].append({
-            "id": item_id, "source": source, "name": name,
-            "type": "note", "text": chunk[:500], "embedding": vec,
-        })
-        existing.add(item_id)
-        new_count += 1
-    return new_count
+def load_index():
+    """The index as the grid currently holds it (no disk read)."""
+    grid = runtime.get_runtime().grid
+    return {
+        "items": grid.index_items(),
+        "meta": {**grid.index_meta, "total": grid.index_count()},
+    }
 
-
-def index_sources():
-    """Re-index all configured sources. Returns (new_items, total_items)."""
-    config.ensure_dirs()
-    idx = load_index()
-    existing = set(i["id"] for i in idx["items"])
-    total_new = 0
-
-    for src_dir in config.get_sources():
-        if not os.path.isdir(src_dir):
-            print(f"  (skip: {src_dir} does not exist)")
-            continue
-        source = os.path.basename(os.path.normpath(src_dir))
-        files = sorted(glob.glob(f"{src_dir}/**/*.md", recursive=True))
-        print(f"📄 {source} — {len(files)} markdown files")
-        for fpath in files:
-            fname = os.path.relpath(fpath, src_dir)
-            try:
-                with open(fpath, encoding="utf-8", errors="ignore") as f:
-                    content = f.read()
-            except Exception:
-                continue
-            if not content.strip():
-                continue
-            n = _index_file(idx, source, fname, content, existing)
-            if n:
-                print(f"    + {fname} ({n} chunk(s))")
-            total_new += n
-
-    save_index(idx)
-    return total_new, len(idx["items"])
-
-
-# ─── Search ────────────────────────────────────────────────
 
 def search(query, n=8, source_filter=None):
-    """Semantic search; optional filter by source tag."""
-    idx = load_index()
-    items = idx["items"]
-    if not items:
+    """Semantic search over the in-memory grid; optional source tag filter."""
+    grid = runtime.get_runtime().grid
+    if grid.index_count() == 0:
         return []
-    if source_filter:
-        items = [i for i in items if i.get("source") == source_filter]
-    if not items:
-        return []
-    q_vec = embed(query)
-    scored = sorted(
-        ((cosine_sim(q_vec, i["embedding"]), i) for i in items),
-        key=lambda x: -x[0])
-    return scored[:n]
+    return grid.search(_query_vector(grid, query), n=n, source_filter=source_filter)
+
+
+def _query_vector(grid, query):
+    """Embed once per distinct query, then answer from the grid's cache."""
+    cached = grid.cached_vector(query)
+    if cached is not None:
+        return cached
+    vector = embed(query)
+    grid.remember_vector(query, vector)
+    return vector
 
 
 def format_results(results):
@@ -155,3 +94,57 @@ def format_results(results):
         lines.append(f"[{i+1}] ({score*100:.0f}%) {item.get('source')}/{item.get('name')}")
         lines.append(f"    {item.get('text', '')[:150]}")
     return "\n".join(lines)
+
+
+# ─── Indexing ──────────────────────────────────────────────
+
+def index_sources():
+    """(Re)index all configured sources. Returns (new_items, total_items)."""
+    store = runtime.get_runtime()
+    grid = store.grid
+    total_new = 0
+
+    for src_dir in config.get_sources():
+        if not os.path.isdir(src_dir):
+            _log(f"  (skip: {src_dir} does not exist)")
+            continue
+        source = os.path.basename(os.path.normpath(src_dir))
+        files = sorted(glob.glob(f"{src_dir}/**/*.md", recursive=True))
+        _log(f"📄 {source} — {len(files)} markdown files")
+        for fpath in files:
+            fname = os.path.relpath(fpath, src_dir)
+            try:
+                with open(fpath, encoding="utf-8", errors="ignore") as f:
+                    content = f.read()
+            except OSError as exc:
+                _log(f"    ✗ {fname}: {exc}")
+                continue
+            if not content.strip():
+                continue
+            added = _index_file(grid, source, fname, content)
+            if added:
+                _log(f"    + {fname} ({added} chunk(s))")
+            total_new += added
+
+    store.flush()
+    return total_new, grid.index_count()
+
+
+def _index_file(grid, source, name, content):
+    """Embed one file (possibly chunked); returns count of new chunks."""
+    added = 0
+    for i, chunk in enumerate(chunk_text(content)):
+        item_id = make_item_id(source, f"{name}.{i}")
+        if grid.has_index_item(item_id):
+            continue
+        try:
+            vector = embed(chunk)
+        except Exception as exc:  # noqa: BLE001 - one bad chunk must not stop the run
+            _log(f"    ✗ {name}[{i}]: {exc}")
+            continue
+        grid.add_index_item({
+            "id": item_id, "source": source, "name": name,
+            "type": "note", "text": chunk[:500], "embedding": vector,
+        })
+        added += 1
+    return added

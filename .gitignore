@@ -3,3 +3,4 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 benchmark/embed_cache.json
+.venv/

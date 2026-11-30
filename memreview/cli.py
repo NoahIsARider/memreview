@@ -13,6 +13,7 @@ Usage:
   memreview review                — show due SRS items
   memreview review <id> [y|n]     — mark item reviewed (y=correct / n=reschedule)
   memreview stats                 — SRS stats
+  memreview flush                 — persist pending writes to disk now
   memreview contexts              — list saved context snapshots
 """
 import argparse
@@ -54,6 +55,7 @@ def main(argv=None):
     sp.add_argument("correct", nargs="?", choices=["y", "n"], default="y")
 
     sp = sub.add_parser("stats", help="SRS stats")
+    sp = sub.add_parser("flush", help="persist pending writes to disk now")
     sp = sub.add_parser("contexts", help="list saved snapshots")
 
     args = p.parse_args(argv)
@@ -94,6 +96,11 @@ def main(argv=None):
     elif args.cmd == "stats":
         s = srs.stats()
         print(f"total: {s['total']} · due today: {s['due_today']} · graduated: {s['graduated']}")
+    elif args.cmd == "flush":
+        from . import runtime
+        ok = runtime.flush()
+        print("✅ flushed" if ok else "❌ flush failed, see stderr")
+        return 0 if ok else 1
     elif args.cmd == "contexts":
         print(context.list_contexts())
     return 0

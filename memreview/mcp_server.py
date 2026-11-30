@@ -20,13 +20,16 @@ from datetime import datetime
 
 from . import config
 
-try:
-    from mcp.server.fastmcp import FastMCP
-except ImportError:  # mcp SDK not installed — give a clear hint
-    sys.stderr.write(
-        "memreview-mcp requires the MCP SDK. Install it with:\n"
-        "    pip install -e \".[mcp-server]\"   # or: pip install mcp\n")
-    sys.exit(1)
+try:  # mcp 2.x renamed FastMCP to MCPServer
+    from mcp.server.mcpserver import MCPServer as FastMCP
+except ImportError:
+    try:  # mcp 1.x
+        from mcp.server.fastmcp import FastMCP
+    except ImportError:  # SDK not installed — give a clear hint
+        sys.stderr.write(
+            "memreview-mcp requires the MCP SDK. Install it with:\n"
+            "    pip install -e \".[mcp-server]\"   # or: pip install mcp\n")
+        sys.exit(1)
 
 mcp = FastMCP("memreview")
 

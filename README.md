@@ -133,22 +133,46 @@ Trae works the same way (command + args in its MCP settings). If the
 ## How it works
 
 ```
-        Markdown files                index.json                queries
-  ┌─────────────────────┐     ┌──────────────────────┐    ┌─────────────┐
-  │ notes/*.md          │ ──► │ chunk → embed (local)│◄── │ search "..."│
-  │ journal/*.md        │     │ cosine similarity    │    └─────────────┘
-  │ skills/*.md         │     └──────────────────────┘
-  └─────────────────────┘
-        + SRS store (items.json) ──► due-today review on 1/3/7/14/30 days
+   Markdown files              ← the durable record, human-readable
+   notes/ journal/ skills/
+             │  index: embed each 800-char chunk once (incremental)
+             ▼
+   ┌──────────────────────── in-memory grid ────────────────────────┐
+   │  chunks + embeddings   cards + review history   query cache    │
+   │  one normalised matrix — search, due, stats answer from here   │
+   └──────────────────────────────┬────────────────────────────────┘
+        data pump (every 0.5s)    │    atomic write + mtime merge
+                                  ▼
+                     index.json        srs/items.json
 ```
 
-- **Incremental indexing** — only new/changed files are embedded (id = hash of
+- **Reads never touch disk.** Search runs one matrix multiply over the
+  embeddings held in memory, so the thousandth query in a session costs the
+  same as the first. `due` and `stats` are dictionary scans, not file parses.
+- **Writes are deferred.** `add` and `review` update the grid and mark it
+  dirty; a background pump persists it. A mutation returns before the file is
+  written, and the pump merges anything another process wrote in the meantime
+  (a review recorded by the CLI is never lost by a running MCP server).
+- **Files stay the truth.** The pump writes atomically (temp file plus rename),
+  the grid is rebuilt from disk on every start, and `memreview flush` forces
+  the write when a shell script is about to read the JSON.
+- **Incremental indexing** — only new chunks are embedded (id = hash of
   source+name+chunk).
 - **Chunking** — long files are split into 800-char overlapping windows so a
   search can find a needle in a haystack.
 - **Filterable** — each source directory becomes a tag (`--source`).
-- **Zero servers** — a Python script + Ollama (or any `/api/embeddings`
+- **Zero servers** — a Python package plus Ollama (or any `/api/embeddings`
   endpoint you point `MEMREVIEW_EMBED_URL` at).
+
+### Architecture, in five lines
+
+```
+Style: space-based transfer at process scale — in-memory grid, no store in the read path.
+Drivers: latency of repeated queries, one binary serving both CLI and MCP clients.
+Given up: cross-process consistency is eventual (one flush interval), no distributed grid.
+Boundaries: only grid.py holds state; indexer.py and srs.py are facades; only writers.py knows the file shape.
+Re-evaluate if: the corpus stops fitting in memory, or more than a handful of processes write at once.
+```
 
 ## Configuration (all via env vars)
 
@@ -159,20 +183,30 @@ Trae works the same way (command + args in its MCP settings). If the
 | `MEMREVIEW_EMBED_URL` | `http://localhost:11434/api/embeddings` | embedding endpoint |
 | `MEMREVIEW_EMBED_MODEL` | `nomic-embed-text` | embedding model |
 | `MEMREVIEW_TZ_OFFSET_HOURS` | `8` | SRS day boundary |
+| `MEMREVIEW_FLUSH_INTERVAL_S` | `0.5` | pump interval, i.e. the crash window |
 
 ## Project layout
 
 ```
 memreview/
 ├── memreview/
-│   ├── indexer.py    # semantic index + search (Ollama embeddings)
+│   ├── grid.py       # in-memory working set: chunks, cards, query cache
+│   ├── readers.py    # cold-start hydration (disk → grid)
+│   ├── writers.py    # atomic persistence (grid → disk)
+│   ├── pump.py       # background data pump, mtime-guarded merge
+│   ├── runtime.py    # deployment manager: one grid + pump per process
+│   ├── indexer.py    # facade: embed, index, search
+│   ├── srs.py        # facade: spaced-repetition engine (1/3/7/14/30 days)
 │   ├── context.py    # context snapshots: save / restore / reset dumps
-│   ├── srs.py        # spaced-repetition engine (1/3/7/14/30 days)
 │   ├── mcp_server.py # `memreview-mcp` — MCP server (stdio, local-first)
 │   ├── cli.py        # `memreview` command
 │   └── config.py     # env-driven paths & embedding config
+├── benchmark/        # AgentForget retention benchmark
 ├── tests/
-│   └── test_mcp_server.py  # end-to-end MCP client test (isolated HOME)
+│   ├── test_grid.py      # grid behaviour, no disk in the read path
+│   ├── test_pump.py      # deferred writes, atomic files, merges
+│   ├── test_facade.py    # srs/indexer API and runtime lifecycle
+│   └── test_mcp_server.py # end-to-end MCP client test (isolated HOME)
 ├── pyproject.toml
 └── LICENSE
 ```

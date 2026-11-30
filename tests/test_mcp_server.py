@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """End-to-end test for the memreview MCP server (stdio, isolated HOME)."""
 import asyncio
-import json
 import os
 import shutil
 import sys
@@ -56,7 +55,9 @@ async def main():
 
             # path traversal must be rejected (server returns isError)
             res = await session.call_tool("memory_read", arguments={"path": "../../etc/passwd"})
-            if not getattr(res, "isError", False):
+            # mcp 1.x exposes `isError`, 2.x renamed it to `is_error`
+            blocked = bool(getattr(res, "isError", False) or getattr(res, "is_error", False))
+            if not blocked:
                 print("❌ traversal NOT blocked!")
                 sys.exit(1)
             print("✅ traversal blocked (server returned error)")
