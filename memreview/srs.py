@@ -51,10 +51,15 @@ def add(category, front, back, example=""):
     return dict(item)
 
 
+def _is_due(item, today):
+    scheduled = item.get("next_review")
+    return isinstance(scheduled, str) and scheduled != "graduated" and scheduled <= today
+
+
 def due():
-    """Items due for review today."""
+    """Items scheduled for today or an earlier date."""
     today = today_str()
-    return [i for i in _grid().srs_items() if i.get("next_review") == today]
+    return [i for i in _grid().srs_items() if _is_due(i, today)]
 
 
 def stats():
@@ -62,7 +67,7 @@ def stats():
     today = today_str()
     return {
         "total": len(items),
-        "due_today": sum(1 for i in items if i.get("next_review") == today),
+        "due_today": sum(1 for i in items if _is_due(i, today)),
         "graduated": sum(1 for i in items if i.get("next_review") == "graduated"),
     }
 
