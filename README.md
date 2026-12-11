@@ -224,3 +224,16 @@ memreview/
 ## License
 
 MIT
+
+### Import an Obsidian vault
+
+```sh
+memreview import-obsidian ~/my-vault --name research --dry-run
+memreview import-obsidian ~/my-vault --name research
+memreview index
+```
+
+The importer copies Markdown, retaining front matter, tags and relative paths.
+Repeat the command to bring in changed notes. Local edits that differ from
+the last imported version are flagged as conflicts. The import leaves
+deleted source notes in place and preserves existing SRS records.
