@@ -17,6 +17,8 @@ Usage:
   memreview contexts              — list saved context snapshots
 """
 import argparse
+import json
+from pathlib import Path
 import sys
 
 from . import __version__, context, indexer, srs
@@ -58,11 +60,25 @@ def main(argv=None):
     sp = sub.add_parser("flush", help="persist pending writes to disk now")
     sp = sub.add_parser("contexts", help="list saved snapshots")
 
+    sp = sub.add_parser("import-obsidian", help="import Markdown notes from an Obsidian vault")
+    sp.add_argument("vault", type=Path)
+    sp.add_argument("--name", required=True, help="destination folder under managed notes")
+    sp.add_argument("--dry-run", action="store_true")
+
     args = p.parse_args(argv)
     if not args.cmd:
         p.print_help()
         return 0
 
+    if args.cmd == "import-obsidian":
+        from .obsidian import import_vault
+
+        try:
+            result = import_vault(args.vault, args.name, dry_run=args.dry_run)
+        except (OSError, ValueError) as error:
+            p.exit(1, f"import failed: {error}\n")
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return int(any(item["status"] == "conflict" for item in result))
     if args.cmd == "index":
         new, total = indexer.index_sources()
         print(f"✅ done: +{new} new, {total} total")
